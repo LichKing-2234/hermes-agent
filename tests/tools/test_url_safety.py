@@ -160,6 +160,22 @@ class TestProxyEnvironmentDnsDelegation:
         with _resolves_to("198.18.0.23"):
             assert is_safe_url(url) is expected
 
+    def test_wecom_cdn_subdomain_allowed_with_benchmark_ip(self):
+        with _resolves_to("198.18.0.23"):
+            assert is_safe_url(
+                "https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/image"
+            ) is True
+
+    def test_wecom_cdn_exception_requires_https(self):
+        with _resolves_to("198.18.0.23"):
+            assert is_safe_url(
+                "http://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/image"
+            ) is False
+
+    def test_wecom_cdn_exception_does_not_match_unrelated_suffix(self):
+        with _resolves_to("198.18.0.23"):
+            assert is_safe_url("https://notmyqcloud.com/image") is False
+
 
 class TestAsyncIsSafeUrl:
     """async_is_safe_url must match is_safe_url (runs DNS in a thread pool)."""

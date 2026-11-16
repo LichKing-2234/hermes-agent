@@ -88,7 +88,10 @@ _ALWAYS_BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("169.254.0.0/
 
 # Exact HTTPS hostnames allowed to resolve to private/benchmark-space IPs
 # (QQ media legitimately resolves to 198.18.0.0/15 behind local proxy infra).
-_TRUSTED_PRIVATE_IP_HOSTS = frozenset({"multimedia.nt.qq.com.cn"})
+_TRUSTED_PRIVATE_IP_HOSTS = frozenset({
+    "multimedia.nt.qq.com.cn",
+    "*.myqcloud.com",
+})
 _MAX_SSRF_CONNECT_IPS = 8
 
 # 100.64.0.0/10 (CGNAT, RFC 6598) is neither is_private nor is_global in
@@ -371,7 +374,14 @@ def is_always_blocked_url(url: str) -> bool:
 
 def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     """Return True when a trusted HTTPS hostname may bypass IP-class blocking."""
-    return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
+    if scheme != "https":
+        return False
+    if hostname in _TRUSTED_PRIVATE_IP_HOSTS:
+        return True
+    return any(
+        trusted.startswith("*.") and hostname.endswith(trusted[1:])
+        for trusted in _TRUSTED_PRIVATE_IP_HOSTS
+    )
 
 
 def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool) -> Optional[str]:
