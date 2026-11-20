@@ -30,6 +30,7 @@ from agent.skill_utils import (
     SKILL_PROMPT_DESC_LIMIT)
 from tools.skill_manager_guards import (
     _background_review_delete_guard, _background_review_preflight, _background_review_read_before_write_guard,
+    _skill_mutation_path_guard, _skill_mutation_content_guard,
     _containing_skills_root, _curator_consolidation_delete_guard, _is_path_redirect, _pinned_guard,
     _validate_delete_target, _is_background_review, _refusal as _err)
 from tools.skill_manager_batch import (
@@ -423,11 +424,15 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
     """Read-before-write guard (existing targets only), the description budget for the root SKILL.md
     (whichever action and file_path reach it), atomic write, then the security scan; a blocked scan
     restores the original (or unlinks a new file). Error dict or None."""
+    if core_guard := _skill_mutation_path_guard(name, skill_dir, target, action):
+        return core_guard
     original = None
     if target.exists():
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
+    if policy_guard := _skill_mutation_content_guard(skill_dir, original or "", content):
+        return policy_guard
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
@@ -668,12 +673,16 @@ def _remove_file(name: str, file_path: str) -> dict[str, Any]:
     target, err = _resolve_supporting_file(skill_dir, file_path)
     if err:
         return err
+    if core_guard := _skill_mutation_path_guard(name, skill_dir, target, "remove_file"):
+        return core_guard
     if not target.exists():  # list what IS there so the model can pick the right path
         available = [str(f.relative_to(skill_dir)) for subdir in ALLOWED_SUBDIRS
                      if (skill_dir / subdir).exists() for f in (skill_dir / subdir).rglob("*") if f.is_file()]
         return _err(f"File '{file_path}' not found in skill '{name}'.", available_files=available or None)
     if read_guard := _background_review_read_before_write_guard(name, target, "remove_file", file_path):
         return read_guard
+    if policy_guard := _skill_mutation_content_guard(skill_dir, target, ""):
+        return policy_guard
     target.unlink()
     _rmdir_if_empty(target.parent, skill_dir)
     return {"success": True, "message": f"File '{file_path}' removed from skill '{name}'."}

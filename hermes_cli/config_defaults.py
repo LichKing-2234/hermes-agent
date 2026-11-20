@@ -1417,10 +1417,10 @@ DEFAULT_CONFIG = {
         # host-unapproved skill-author code; community hub installs never auto-execute (#63307).
         "inline_shell": False,
         "inline_shell_timeout": 10,  # seconds per !`cmd` snippet
-        # Security-scan skills the agent writes via skill_manage. Off: the agent can run the same
-        # code via terminal() ungated, so it mostly blocks prose with risky keywords. On: a
-        # dangerous verdict is a tool error the agent can retry. Hub installs are always scanned.
+        # Optional skill_manage content scanner; hub installs are always scanned.
         "guard_agent_created": False,
+        # Optional operator-defined per-skill write paths and content rules; no built-in policies.
+        "mutation_policies": [],
         # Advisory NVIDIA SkillEvaluator Tier 1 scan on `hermes skills install` (alongside the
         # enforcing built-in guard), only if `skillevaluator` is on PATH (uv tool install
         # "skillevaluator @ git+https://github.com/NVIDIA/SkillEvaluator.git"). Informational, never

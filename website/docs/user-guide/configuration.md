@@ -921,6 +921,38 @@ When on, any flagged `skill_manage` write surfaces as an approval prompt with th
 
 Writes from the background self-improvement review are always scanned, whatever this setting says: that fork has no `terminal()`, so `skill_manage` is its only way to write a skill. A scan that flags the content, or cannot finish, blocks the write. Approving a staged review write with `/skills approve` runs the same scan.
 
+### Skill mutation policies
+
+`skills.mutation_policies` is an optional list of operator-defined restrictions for
+`skill_manage`. It defaults to `[]`, with no implicit skill-specific restrictions.
+
+```yaml
+skills:
+  mutation_policies:
+    - skills: [my-workflow]
+      writable_paths: ['references/*.md']
+      protected_paths: ['references/actions.md']
+      blocked_content_patterns: ['(?i)operator-only']
+```
+
+`skills` is a non-empty list of canonical skill directory names or name globs; frontmatter
+aliases and category-qualified tool calls resolve to that canonical directory. `writable_paths`
+is required (an empty list makes the skill read-only). `protected_paths` and
+`blocked_content_patterns` are optional lists and default to empty.
+
+Path patterns are relative POSIX paths anchored at the skill root. `*`, `?`, and character
+classes match within one segment; `**` matches zero or more directory segments. A protected
+path wins over an allowed path. The requested path and any resolved symlink destination must
+both be allowed. Multiple matching policies must all permit the operation. A matching policy
+also prevents creating, deleting, or archiving that skill through `skill_manage`.
+
+Content patterns use Python regular expressions against added and removed lines; include
+`(?i)` for case-insensitive matching. They are a heuristic and cannot prove semantic isolation.
+Malformed policies or unreadable configuration fail closed before mutation. Policies are
+profile-scoped and read at operation time, apply to foreground and background calls and atomic
+batches, and remain in force when replaying an approved staged write. These policies cover
+`skill_manage`; generic file and terminal tools keep their existing permission model.
+
 ### Write approval for skill writes
 
 Independent of the content scanner above, `skills.write_approval` gates every skill write made through the `skill_manage` tool (create / edit / patch / delete / supporting files) behind your explicit approval — the same approve/deny mechanism as dangerous commands:

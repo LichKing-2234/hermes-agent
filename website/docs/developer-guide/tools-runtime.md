@@ -8,6 +8,19 @@ description: "Runtime behavior of the tool registry, toolsets, dispatch, and ter
 
 Hermes tools are self-registering functions grouped into toolsets and executed through a central registry/dispatch system.
 
+## Configured skill mutation policies
+
+`tools/skill_manager_guards.py` enforces the active profile's `skills.mutation_policies` at
+the `skill_manage` write boundary. The default is an empty list. The engine contains no
+application-specific skill names, protected reference names, or content patterns.
+
+Policies apply to foreground/background calls, package creation/deletion, file removal,
+aliases, both lexical and resolved symlink paths, and atomic batches. Multiple matching
+policies must all allow the file operation. Optional operator regexes inspect changed lines,
+including deletions; they are a heuristic, not a semantic sandbox. Direct generic file and
+terminal tools retain their existing permission model. See
+[skill mutation policies](../user-guide/configuration.md#skill-mutation-policies) for the schema.
+
 Primary files:
 
 - `tools/registry.py`

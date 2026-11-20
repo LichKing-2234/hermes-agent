@@ -4,13 +4,78 @@ operation may proceed, else a refusal (error dict or message). Origin-owned stat
 so test patches keep working."""
 
 import contextvars as _ctxvars
+import difflib
+import fnmatch
 import logging
+import re
 import threading
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger("tools.skill_manager_tool")
+
+
+def _policy_string_list(policy: dict, key: str, *, required: bool = False) -> list[str]:
+    if required and key not in policy:
+        raise ValueError(f"{key} is required")
+    value = policy.get(key, [])
+    if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
+        raise ValueError(f"{key} must be a list of non-empty strings")
+    return value
+
+
+def _validate_mutation_policy(policy: dict) -> dict:
+    keys = {"skills", "writable_paths", "protected_paths", "blocked_content_patterns"}
+    if not isinstance(policy, dict) or set(policy) - keys:
+        raise ValueError("each policy must be a mapping containing only documented policy fields")
+    selectors = _policy_string_list(policy, "skills", required=True)
+    if not selectors:
+        raise ValueError("skills must contain at least one directory-name selector")
+    writable = _policy_string_list(policy, "writable_paths", required=True)
+    protected = _policy_string_list(policy, "protected_paths")
+    for pattern in writable + protected:
+        path = PurePosixPath(pattern)
+        if path.is_absolute() or ".." in path.parts or "\\" in pattern:
+            raise ValueError("path patterns must be relative POSIX paths without '..'")
+    content = _policy_string_list(policy, "blocked_content_patterns")
+    return {"skills": selectors, "writable_paths": writable, "protected_paths": protected,
+            "content_patterns": [re.compile(pattern) for pattern in content]}
+
+
+def _matching_mutation_policies(skill_dir: Path):
+    """Read the active profile on each operation; no built-in skill names or business rules."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    try:
+        skills = load_config_readonly().get("skills", {})
+        if not isinstance(skills, dict):
+            raise ValueError("skills must be a mapping")
+        configured = skills.get("mutation_policies", [])
+        if not isinstance(configured, list):
+            raise ValueError("expected a list")
+        policies = [_validate_mutation_policy(rule) for rule in configured]
+        if not policies:
+            return [], None
+        canonical = skill_dir.resolve().name
+        return [p for p in policies if any(fnmatch.fnmatchcase(canonical, s) for s in p["skills"])], None
+    except (OSError, ValueError, TypeError, re.error, ConfigBackendUnavailable) as exc:
+        return [], _refusal(
+            f"Refusing skill mutation: skills.mutation_policies could not be loaded: {exc}. "
+            "Repair the operator configuration before retrying.",
+            _mutation_policy=True, _policy_config_error=True)
+
+
+def _policy_path_matches(relative: str, pattern: str) -> bool:
+    """Match anchored path segments; '*' stays within one segment and '**' spans directories."""
+    def match(parts, patterns):
+        if not patterns:
+            return not parts
+        if patterns[0] == "**":
+            return any(match(parts[i:], patterns[1:]) for i in range(len(parts) + 1))
+        return bool(parts and fnmatch.fnmatchcase(parts[0], patterns[0])
+                    and match(parts[1:], patterns[1:]))
+    return match(PurePosixPath(relative).parts, PurePosixPath(pattern).parts)
 
 
 def _refusal(message: str, **extra: Any) -> dict[str, Any]:
@@ -254,15 +319,71 @@ def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
     return None
 
 def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
-    """Guards that run on the bare action/name before any handler, for the single-op AND the
-    batch path: the content lock (every mutating action) and the ownership delete guard."""
+    """Apply locks, configured package protection, and autonomous ownership guards to singles/batches."""
+    from tools import skill_manager_tool as _smt
+    if name_error := _smt._validate_name(name if action == "create" or not name else Path(name).name):
+        return _refusal(name_error)
+    # Validate before discovery/lock helpers read the backend: an unavailable managed config
+    # raises SystemExit, and must become a tool refusal rather than terminate the agent.
+    _, error = _matching_mutation_policies(Path(name or "."))
+    if error:
+        return error
     if (locked := _locked_guard(name, action)) is not None:
         return locked
-    if action != "delete":
-        return None
-    from tools import skill_manager_tool as _smt
     existing = _smt._find_skill(name)
-    return _background_review_delete_guard(name, existing["path"]) if existing else None
+    skill_dir = existing["path"] if existing else Path(name or ".")
+    policies, error = _matching_mutation_policies(skill_dir)
+    if error:
+        return error
+    if policies and action in {"create", "delete"}:
+        return _refusal(
+            f"Refusing {action} of skill '{name}': its configured mutation policy protects the package. "
+            "Use operator maintenance outside skill_manage for package changes.", _mutation_policy=True)
+    if action == "delete" and existing:
+        return _background_review_delete_guard(name, skill_dir)
+    return None
+
+
+def _skill_mutation_path_guard(name: str, skill_dir: Path, target: Path, action: str) -> Optional[dict[str, Any]]:
+    """Apply configured path rules to both the requested spelling and its resolved symlink target."""
+    policies, error = _matching_mutation_policies(skill_dir)
+    if error or not policies:
+        return error
+    try:
+        relatives = {target.relative_to(skill_dir).as_posix(),
+                     target.resolve().relative_to(skill_dir.resolve()).as_posix()}
+    except ValueError:
+        return _refusal(f"Refusing {action}: target is outside skill '{name}'.", _mutation_policy=True)
+    for policy in policies:
+        for relative in relatives:
+            writable = any(_policy_path_matches(relative, p) for p in policy["writable_paths"])
+            protected = any(_policy_path_matches(relative, p) for p in policy["protected_paths"])
+            if not writable or protected:
+                return _refusal(
+                    f"Refusing {action} of '{relative}' in skill '{name}': configured mutation policy "
+                    "protects this path. Use operator maintenance outside skill_manage to change it.",
+                    _mutation_policy=True)
+    return None
+
+
+def _skill_mutation_content_guard(skill_dir: Path, original: str | Path, content: str) -> Optional[dict[str, Any]]:
+    """Apply optional operator regexes to changed lines, including removed text."""
+    policies, error = _matching_mutation_policies(skill_dir)
+    if error:
+        return error
+    patterns = [pattern for policy in policies for pattern in policy["content_patterns"]]
+    if not patterns:
+        return None
+    if isinstance(original, Path):
+        original = original.read_text(encoding="utf-8-sig")
+    changed = "\n".join(line[2:] for line in difflib.ndiff(original.splitlines(), content.splitlines())
+                        if line.startswith(("+ ", "- ")))
+    if any(pattern.search(changed) for pattern in patterns):
+        return _refusal(
+            "Refusing skill mutation: changed content matches a configured blocked_content_patterns rule. "
+            "Use operator maintenance outside skill_manage to change protected instructions.",
+            _mutation_policy=True)
+    return None
 
 
 def _curator_consolidation_delete_guard(
