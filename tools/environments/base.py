@@ -455,11 +455,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         On success ``_snapshot_ready`` is set so commands source the snapshot instead of running
         under ``bash -l``. On failure, fall back to ``bash -l`` per command — unless a non-login
         probe shows login bash itself is dead, in which case prefer ``bash -c``."""
+        from tools.environments.base_bootstrap import run_session_bootstrap
+
         bootstrap = _snapshot_bootstrap_script(
             excluded_names=self._snapshot_excluded_passthrough_names(), **self._snapshot_script_kwargs(self.cwd))
         try:
-            proc = self._run_bash(bootstrap, login=True, timeout=self._snapshot_timeout)
-            result = self._wait_for_process(proc, timeout=self._snapshot_timeout)
+            result = run_session_bootstrap(self, bootstrap, login=True, timeout=self._snapshot_timeout)
             if int(result.get("returncode") or 0) != 0:
                 raise RuntimeError(f"snapshot bootstrap failed with exit code {result.get('returncode')}")
             self._snapshot_ready = True
@@ -480,10 +481,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
 
     def _probe_nonlogin_fallback(self, detail: str) -> tuple[bool, str]:
         """Run ``true`` under non-login bash; return ``(prefer_nonlogin, detail)``."""
+        from tools.environments.base_bootstrap import run_session_bootstrap
+
         probe_timeout = min(15, self._snapshot_timeout)
         try:
-            probe = self._run_bash("true", login=False, timeout=probe_timeout)
-            probe_result = self._wait_for_process(probe, timeout=probe_timeout)
+            probe_result = run_session_bootstrap(self, "true", login=False, timeout=probe_timeout)
             prefer_nonlogin = int(probe_result.get("returncode") or 0) == 0
             if not prefer_nonlogin:
                 detail = (probe_result.get("stdout") or detail).strip() or detail

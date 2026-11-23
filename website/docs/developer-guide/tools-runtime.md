@@ -237,6 +237,12 @@ It also supports:
 - PTY mode
 - approval callbacks for dangerous commands
 
+Shell snapshot initialization and its non-login fallback probe have independent wall-clock
+deadlines covering both process creation and waiting. A stalled bootstrap releases the shared
+environment creation lock; cleanup runs separately, including for a process that appears after
+the deadline. A late result cannot mark a timed-out snapshot ready. These bounds use the
+backend's existing snapshot timeout and the normal command-wait grace.
+
 `tools/process_registry_checkpoint.py` owns running-process checkpoints and
 PID-safe adoption. Completed output is separate: `tools/process_registry_results.py`
 writes one atomic, redacted receipt per process under the profile's
