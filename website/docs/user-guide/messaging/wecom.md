@@ -252,6 +252,12 @@ Short replies finish in the original streaming message. [WeCom sets a 10-minute 
 
 Reply-mode also works for media: uploaded media can be sent as a reply to the originating message.
 
+## Paused group notifications
+
+When WeCom refuses a proactive send with error `93001`, Hermes keeps the configured group and pauses further pushes to it, including after a gateway restart. Other groups and bots continue normally. A paused notification does not count as delivered.
+
+To resume notifications, mention the bot with a message in the same group. The message must pass the group's access rules. Hermes then allows future pushes automatically. It does not send a backlog of missed messages.
+
 ## Connection and Reconnection
 
 The adapter maintains a persistent WebSocket connection to WeCom's gateway at `wss://openws.work.weixin.qq.com`.

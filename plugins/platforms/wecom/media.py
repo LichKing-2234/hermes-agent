@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlparse
 
 from agent.i18n import t
 from gateway.platforms.base import SendResult, cache_document_from_bytes_async, cache_image_from_bytes_async
+from plugins.platforms.wecom.proactive import RoomPushPaused
 
 logger = logging.getLogger("plugins.platforms.wecom.adapter")
 
@@ -299,6 +300,8 @@ class WeComMediaMixin:
     async def _send_media_source(self, chat_id: str, media_source: str, caption: Optional[str] = None, file_name: Optional[str] = None, reply_to: Optional[str] = None) -> SendResult:
         if not chat_id:
             return SendResult(success=False, error="chat_id is required")
+        if not self._reply_req_id_for_message(reply_to) and self._push_pauses.paused(chat_id):
+            return self._paused_result()
         try:
             prepared = await self._prepare_outbound_media(media_source, file_name=file_name)
         except Exception as exc:
@@ -323,6 +326,8 @@ class WeComMediaMixin:
             else:
                 media_response = await self._send_media_message(chat_id, prepared["final_type"], upload_result["media_id"])
             logger.info("[%s] %s OK: %s", self.name, "send_reply_media" if reply_req_id else "send_media_message", media_response)
+        except RoomPushPaused:
+            return self._paused_result()
         except TimeoutError:
             logger.error("[%s] TIMEOUT in _send_media_source for %s", self.name, media_source)
             return SendResult(success=False, error="Timeout sending media to WeCom")
@@ -339,7 +344,7 @@ class WeComMediaMixin:
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         result = await self._send_media_source(chat_id=chat_id, media_source=image_url, caption=caption, reply_to=reply_to)
-        if result.success or not self._looks_like_url(image_url):
+        if result.success or result.error_kind == "forbidden" or not self._looks_like_url(image_url):
             return result
         logger.warning("[%s] Falling back to text send for image URL %s: %s", self.name, image_url, result.error)
         return await self.send(chat_id=chat_id, content=f"{caption}\n{image_url}" if caption else image_url, reply_to=reply_to)

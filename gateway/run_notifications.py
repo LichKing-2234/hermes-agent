@@ -475,6 +475,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             else:
                 result = await transport.adapter.send(str(home.chat_id), message)
             if _send_failed(result):
+                # The transport logged the refusal. Keep the notice owed without
+                # repeating a warning on every housekeeping tick.
+                raw = getattr(result, "raw_response", None)
+                if isinstance(raw, dict) and raw.get("delivery_paused") is True:
+                    return False
                 logger.warning(failure_fmt, platform.value, home.chat_id, _send_error(result))
                 return False
             return True

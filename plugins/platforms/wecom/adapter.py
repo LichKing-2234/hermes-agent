@@ -36,6 +36,7 @@ from utils import env_float
 
 from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret, send_error
 from gateway.platforms.send_targets import StandaloneSendPolicy, parse_nonempty
+from plugins.platforms.wecom.proactive import PAUSED_MESSAGE, ROOM_DENIED, RoomPushPaused, RoomPushPauses
 from plugins.platforms.wecom.send_queue import ChatSendQueueMixin
 from plugins.platforms.wecom.media import WeComMediaMixin, APP_CMD_SEND
 from plugins.platforms.wecom.streaming import (
@@ -127,6 +128,7 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
 
         self._bot_id = _setting("bot_id", env="WECOM_BOT_ID")
         self._secret = _setting("secret", env="WECOM_SECRET")
+        self._push_pauses = RoomPushPauses(self._bot_id)
         self._ws_url = _setting("websocket_url", "websocketUrl", env="WECOM_WEBSOCKET_URL", default=DEFAULT_WS_URL) or DEFAULT_WS_URL
         self._dm_policy = _setting("dm_policy", env="WECOM_DM_POLICY", default="pairing").lower()
         # WECOM_ALLOWED_USERS fallback: env-only allowlist setups otherwise drop every DM at intake.
@@ -175,6 +177,9 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
             self._mark_connected()
             self._listen_task, self._heartbeat_task = asyncio.create_task(self._listen_loop()), asyncio.create_task(self._heartbeat_loop())
             logger.info("[%s] Connected to %s", self.name, self._ws_url)
+            home = self.config.home_channel
+            if home and self._push_pauses.paused(home.chat_id):
+                logger.info("[%s] Home channel pushes remain paused pending room activity", self.name)
             self._wire_plugin_handlers(None)  # ctx.register_platform_handler hooks
             return True
         except Exception as exc:  # the raw text may echo an env proxy's secret
@@ -376,8 +381,21 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
             self._pending_responses.pop(req_id, None)
 
     async def _send_request(self, cmd: str, body: dict[str, Any], timeout: float = REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
+        # Both proactive Markdown and media use this path. Replies to a callback
+        # have their own req_id and must remain usable while a room is paused.
+        chat = str(body.get("chatid") or "") if cmd == APP_CMD_SEND else ""
+        if chat and self._push_pauses.paused(chat):
+            raise RoomPushPaused(PAUSED_MESSAGE)
         self._require_ws()
-        return await self._request(cmd, self._new_req_id(cmd), body, timeout)
+        prior = self._last_chat_req_ids.get(chat)
+        response = await self._request(cmd, self._new_req_id(cmd), body, timeout)
+        if chat and response.get("errcode") == ROOM_DENIED:
+            # A fresh callback may have arrived while the refusal was in flight.
+            if prior == self._last_chat_req_ids.get(chat):
+                self._push_pauses.pause(chat)
+                logger.warning("[%s] Proactive room delivery refused (93001). %s", self.name, PAUSED_MESSAGE)
+                raise RoomPushPaused(PAUSED_MESSAGE)
+        return response
 
     async def _send_reply_request(self, reply_req_id: str, body: dict[str, Any], cmd: str = APP_CMD_RESPONSE, timeout: float = REQUEST_TIMEOUT_SECONDS) -> dict[str, Any]:
         """Send a reply frame correlated to an inbound callback req_id."""
@@ -432,8 +450,6 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
             # INFO: a msgid redelivered after a processing exception is dropped for the TTL.
             logger.info("[%s] Duplicate message %s ignored (dedup drop) req_id=%s sender=%r chattype=%r", self.name, msg_id, req_id, sender.get("userid") if sender else None, body.get("chattype"))
             return
-        if req_id:
-            bounded_put(self._reply_req_ids, msg_id, req_id, DEDUP_MAX_SIZE)
         chat_id = str(body.get("chatid") or sender_id).strip()
         logger.info("[%s] Inbound callback: chattype=%r chatid=%r sender=%r msgtype=%r has_chatid=%s", self.name, body.get("chattype"), body.get("chatid"), sender_id, body.get("msgtype"), bool(body.get("chatid")))
         if not chat_id:
@@ -442,8 +458,6 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         is_group = str(body.get("chattype") or "").lower() == "group"
         if not self._admit_inbound(is_group, chat_id, sender_id):
             return
-        # Post-policy: cache req_id so sends can fall back to passive reply (required in groups).
-        self._remember_chat_req_id(chat_id, req_id)
         text, reply_text = self._extract_text(body)
         if is_group and text:
             text = re.sub(r"^@\S+\s*", "", text).strip()  # "@Bot /approve" -> "/approve"
@@ -455,6 +469,12 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         if not text and not media_urls:
             logger.info("[%s] Empty WeCom message skipped: is_group=%s chat=%s msgtype=%r", self.name, is_group, chat_id, body.get("msgtype"))
             return
+        # A dropped or empty message must not provide a reply route or unpause a room.
+        if req_id.strip() and sender_id:
+            bounded_put(self._reply_req_ids, msg_id, req_id, DEDUP_MAX_SIZE)
+            self._remember_chat_req_id(chat_id, req_id)
+            if is_group and body.get("chatid"):
+                self._push_pauses.resume(chat_id)
         source = self.build_source(chat_id=chat_id, chat_type="group" if is_group else "dm", user_id=sender_id or None, user_name=sender_id or None,
                                    message_id=msg_id)
         event = MessageEvent(
@@ -592,11 +612,21 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
     async def _send_proactive_markdown(self, chat_id: str, content: str) -> dict[str, Any]:
         return await self._send_request(APP_CMD_SEND, {"chatid": chat_id, **self._markdown_body(content)})
 
+    @staticmethod
+    def _paused_result() -> SendResult:
+        return SendResult(success=False, error=PAUSED_MESSAGE, error_kind="forbidden",
+                          raw_response={"delivery_paused": True})
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        return result.error_kind == "forbidden"
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send standalone markdown (never touches active streams); serialized per chat for the 30 msgs/min
         limit (846607). ``metadata["is_approval_prompt"]`` uses the control lane."""
         if not chat_id:
             return SendResult(success=False, error="chat_id is required")
+        if not self._reply_req_id_for_message(reply_to) and self._push_pauses.paused(chat_id):
+            return self._paused_result()
         metadata = metadata or {}  # pops mutate the caller's dict on purpose (consumed flags)
         is_control = metadata.pop("is_approval_prompt", False)
         # Approval *confirmations* must not consume the req_id the stream consumer still needs.
@@ -640,6 +670,8 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
                 return SendResult(success=False, error="No req_id available for group chat (passive reply required)")
             else:
                 response = await self._send_proactive_markdown(chat_id, content)
+        except RoomPushPaused:
+            return self._paused_result()
         except TimeoutError:
             return SendResult(success=False, error="Timeout sending message to WeCom")
         except (OSError, RuntimeError, ValueError) as exc:
@@ -756,6 +788,8 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         return send_error("WeCom requirements not met. Need aiohttp + WECOM_BOT_ID/SECRET.")
     try:
         adapter = WeComAdapter(pconfig)
+        if adapter._push_pauses.paused(chat_id):
+            return send_error(PAUSED_MESSAGE)
         if not await adapter.connect():
             return send_error(f"WeCom: failed to connect - {getattr(adapter, 'fatal_error_message', None) or 'unknown error'}")
         try:
