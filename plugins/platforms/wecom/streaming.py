@@ -14,7 +14,7 @@ logger = logging.getLogger("plugins.platforms.wecom.adapter")
 
 APP_CMD_RESPONSE = "aibot_respond_msg"
 
-# Each reply stream lives ~6 minutes (the connection ping does NOT refresh it); afterwards
+# A stream has a hard lifetime from the first frame, independent of heartbeats. After expiry,
 # 846608 (stream window) / 846604 (req_id window) mean the reply flow is dead. 846609 = ws
 # lost its subscription. 6000 = finalize raced a newer frame (bubble already replaced: benign).
 STREAM_EXPIRED_ERRCODE = 846608
@@ -25,13 +25,13 @@ MAX_STREAM_CONTENT_LENGTH = 20480  # WeCom server-enforced byte limit per frame
 # SDK queue is 100 frames per reqId; cap intermediates (openclaw uses 85) so finalize has room.
 MAX_INTERMEDIATE_FRAMES = 85
 
-# Two defences against the 6-min window (docs/wecom-stream-keepalive-*.md): Layer 2 clock
-# fallback (always on) declines finish=true past STREAM_SAFE_DURATION_SECONDS so the consumer's
-# send() delivers; Layer 1 keep-alive (OFF by default) re-sends accumulated text as finish=false
-# every interval — off because an extra frame widens the ack race double-send relies on.
+# WeCom long-connection protocol (document/path/101463): finish within 10 minutes
+# of the FIRST frame. Allow time for the control queue and any pending ack.
+STREAM_LATEST_CLOSE_SECONDS = 540.0
+STREAM_PENDING_NOTICE = "任务仍在处理中，完成后我会在这里回复。"
 STREAM_SAFE_DURATION_SECONDS = 330.0
 STREAM_KEEPALIVE_INTERVAL_SECONDS = 120.0
-STREAM_KEEPALIVE_ENABLED_DEFAULT = False
+STREAM_KEEPALIVE_ENABLED_DEFAULT = True
 
 
 class WeComStreamExpiredError(RuntimeError):
@@ -66,7 +66,9 @@ class StreamTurn:
         self.start_time = time.monotonic()
         self.last_sent_content: str = ""  # content ACTUALLY sent; final frame must differ or WeCom drops it
         self._intermediate_frames_sent: int = 0
-        self.keepalive_handle: Optional[asyncio.TimerHandle] = None  # cancel on EVERY turn-exit path
+        self.keepalive_handle: Optional[asyncio.TimerHandle] = None
+        self.deadline_task: Optional[asyncio.Task] = None
+        self.deferred = False  # stream closed with a notice, answer still owned by the consumer
 
 
 def _stream_of(body: dict[str, Any]) -> dict[str, Any]:
@@ -181,10 +183,18 @@ class WeComStreamMixin:
             except Exception:
                 pass
 
+    def _stop_stream_timers(self, turn: StreamTurn) -> None:
+        self._cancel_keepalive(turn)
+        task, turn.deadline_task = turn.deadline_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
     def _retire_turn(self, turn: StreamTurn, turn_id: Optional[str]) -> None:
         """Single choke point for "turn is dead": cancel the timer, then drop it from the registry."""
-        self._cancel_keepalive(turn)
-        self._stream_turns.pop(f"{turn.chat_id}:{turn_id or turn.req_id}", None)
+        self._stop_stream_timers(turn)
+        key = f"{turn.chat_id}:{turn_id or turn.req_id}"
+        if self._stream_turns.get(key) is turn:
+            self._stream_turns.pop(key)
 
     def _expire_turn(self, turn: StreamTurn, turn_id: Optional[str]) -> None:
         turn.expired = True
@@ -194,9 +204,42 @@ class WeComStreamMixin:
     def _find_active_turn_for_chat(self, chat_id: str) -> Optional[StreamTurn]:
         return next((t for t in self._stream_turns.values() if t.chat_id == chat_id and not t.finalized), None)
 
+    async def _close_at_deadline(self, turn: StreamTurn, turn_id: Optional[str], owner: Optional[asyncio.Task]) -> None:
+        """Seal the typing bubble even when a tool has produced no text at all."""
+        duration = self._stream_safe_duration_seconds
+        if not duration > 0:
+            duration = STREAM_SAFE_DURATION_SECONDS
+        delay = min(duration, STREAM_LATEST_CLOSE_SECONDS) - _elapsed(turn.start_time)
+        await asyncio.sleep(max(0.0, delay))
+
+        async def close_pending() -> None:
+            # Run in the same FIFO as real finals. A final or a replacement turn
+            # that won the race must never be overwritten by this timer.
+            if self._stream_turns.get(f"{turn.chat_id}:{turn_id or turn.req_id}") is not turn:
+                return
+            turn.deferred = True
+            self._cancel_keepalive(turn)
+            turn.accumulated_text = turn.last_sent_content = ""
+            # A stopped consumer cannot promise a future answer. Use the same
+            # empty finalize as the gateway uses to dismiss an abandoned seed.
+            if owner is not None and owner.done() and owner.cancelling():
+                self._retire_turn(turn, turn_id)
+                await self._send_stream_reply(turn.req_id, turn.stream_id, "", finish=True)
+                return
+            ack = await self._send_stream_reply(turn.req_id, turn.stream_id, STREAM_PENDING_NOTICE, finish=True)
+            logger.info("[%s] Long stream closed at %.1fs (ack_pending=%s); answer pending",
+                        self.name, _elapsed(turn.start_time), bool(ack.get("ack_pending")))
+
+        try:
+            await self._enqueue_chat_send(turn.chat_id, close_pending, is_control=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Never retry a possibly rendered notice. The actual answer is still due.
+            logger.warning("[%s] Long stream close failed (%s, code=%s); answer pending",
+                           self.name, type(exc).__name__, getattr(exc, "errcode", None))
+
     def _arm_keepalive(self, turn: StreamTurn, *, turn_id: Optional[str]) -> None:
         """Arm the keep-alive timer if enabled and not already armed (idempotent)."""
-        if not self._stream_keepalive_enabled or turn.finalized or turn.expired or turn.keepalive_handle is not None:
+        if not self._stream_keepalive_enabled or turn.deferred or turn.finalized or turn.expired or turn.keepalive_handle is not None:
             return
         try:
             turn.keepalive_handle = asyncio.get_running_loop().call_later(self._stream_keepalive_interval_seconds, self._on_keepalive_fire, turn, turn_id)
@@ -205,16 +248,15 @@ class WeComStreamMixin:
 
     def _on_keepalive_fire(self, turn: StreamTurn, turn_id: Optional[str]) -> None:
         turn.keepalive_handle = None
-        if not (turn.finalized or turn.expired):
+        if not (turn.finalized or turn.expired or turn.deferred):
             try:
                 asyncio.ensure_future(self._keepalive_send(turn, turn_id))
             except RuntimeError:
                 pass
 
     async def _keepalive_send(self, turn: StreamTurn, turn_id: Optional[str]) -> None:
-        """Re-send accumulated text as finish=false to refresh the window, then re-arm. Never a placeholder
-        (empty text skips); on 846604/846608 the turn is retired for Layer 2."""
-        if turn.finalized or turn.expired or turn._intermediate_frames_sent >= MAX_INTERMEDIATE_FRAMES:
+        """Re-send accumulated text without extending the absolute stream deadline."""
+        if turn.finalized or turn.expired or turn.deferred or turn._intermediate_frames_sent >= MAX_INTERMEDIATE_FRAMES:
             return  # cap reached: no room for intermediates; let finalize / Layer 2 run
         content = turn.accumulated_text or ""
         if not content.strip():
@@ -299,8 +341,8 @@ class WeComStreamMixin:
 
     async def _finalize_turn(self, turn: StreamTurn, text: str, chat: str, turn_id: Optional[str]) -> bool:
         """Send the finish=true frame (or decline via the Layer 2 clock fallback)."""
-        # Layer 2: an old stream would hit 846604/846608 on finish=true, so decline up front and let
-        # send() deliver once. Skipped with Layer 1 on: the heartbeat refreshed the window.
+        # Preserve the late-final fallback if the deadline task has not yet run.
+        # With refreshes enabled try a real final if it wins the control queue.
         if not self._stream_keepalive_enabled:
             stream_age = time.monotonic() - turn.start_time
             if stream_age >= self._stream_safe_duration_seconds:
@@ -310,12 +352,12 @@ class WeComStreamMixin:
                 )
                 self._expire_turn(turn, turn_id)
                 return False
-        self._cancel_keepalive(turn)
+        self._stop_stream_timers(turn)
         # A final frame identical to the last intermediate is silently dropped — differ via ZWSP.
         final_text = text + "\u200b" if text and text == turn.last_sent_content else text
         await self._send_stream_reply(turn.req_id, turn.stream_id, final_text, finish=True)
         turn.finalized = True
-        self._stream_turns.pop(f"{chat}:{turn_id or turn.req_id}", None)
+        self._retire_turn(turn, turn_id)
         return True
 
     async def _send_stream_frame_inner(self, text: str, *, chat: str, reply_to: Optional[str] = None, finalize: bool = False, turn_id: Optional[str] = None) -> bool:
@@ -324,10 +366,19 @@ class WeComStreamMixin:
             turn = self._locate_turn(chat, reply_to, finalize, turn_id)
             if turn is None or turn.expired:
                 return False
+            if turn.deferred:
+                # Swallow previews. Keep the real final in the independent control
+                # worker even if its caller is cancelled while the notice awaits ack.
+                if not finalize:
+                    return True
+                self._retire_turn(turn, turn_id)
+                return not text.strip() or await self._send_deferred_answer(turn, text)
             if not turn.seeded and not turn.finalized:
                 # Official THINKING_MESSAGE seed; `seeded` prevents a double seed (6000).
                 await self._send_stream_reply(turn.req_id, turn.stream_id, "<think></think>", finish=False)
                 turn.seeded = True
+                turn.deadline_task = asyncio.create_task(
+                    self._close_at_deadline(turn, turn_id, asyncio.current_task()))
                 self._arm_keepalive(turn, turn_id=turn_id)
                 if not text and not finalize:
                     return True  # consumer's explicit seed call — nothing more to send

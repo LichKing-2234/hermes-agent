@@ -186,6 +186,9 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
     async def disconnect(self) -> None:
         self._running = False
         self._mark_disconnected()
+        for turn in self._stream_turns.values():
+            self._stop_stream_timers(turn)
+        self._stream_turns.clear()
         for task in list(self._chat_workers.values()) + list(self._control_workers.values()):
             task.cancel()
         for registry in (self._chat_workers, self._control_workers, self._chat_queues, self._control_queues):
@@ -602,10 +605,29 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
         return await send_chunks(self.truncate_message(content, self.MAX_MESSAGE_LENGTH), lambda chunk: self._enqueue_chat_send(
             chat_id, lambda: self._send_inner(chat_id, chunk, reply_to, force_proactive=force_proactive), is_control=is_control))
 
+    async def _send_deferred_answer(self, turn: StreamTurn, text: str) -> bool:
+        """Use the original callback even if another group message has replaced the cache."""
+        first = True
+
+        async def deliver(chunk: str) -> SendResult:
+            nonlocal first
+            if first:  # This final already owns one control-lane token.
+                first = False
+                return await self._send_markdown(turn.chat_id, chunk, turn.req_id)
+            return await self._enqueue_chat_send(
+                turn.chat_id, lambda: self._send_markdown(turn.chat_id, chunk, turn.req_id))
+
+        result = await send_chunks(self.truncate_message(text, self.MAX_MESSAGE_LENGTH), deliver)
+        logger.info("[%s] Deferred answer send completed (success=%s)", self.name, result.success)
+        return result.success
+
     async def _send_inner(self, chat_id: str, content: str, reply_to: Optional[str] = None, *, force_proactive: bool = False) -> SendResult:
         """Send under the per-chat queue; force_proactive skips passive reply except in groups."""
+        reply_req_id = None if force_proactive and chat_id not in self._group_chat_ids else self._cached_reply_req_id(chat_id, reply_to)
+        return await self._send_markdown(chat_id, content, reply_req_id)
+
+    async def _send_markdown(self, chat_id: str, content: str, reply_req_id: Optional[str]) -> SendResult:
         try:
-            reply_req_id = None if force_proactive and chat_id not in self._group_chat_ids else self._cached_reply_req_id(chat_id, reply_to)
             if reply_req_id:
                 try:
                     response = await self._send_reply_markdown(reply_req_id, content)
@@ -620,7 +642,7 @@ class WeComAdapter(WeComStreamMixin, WeComMediaMixin, ChatSendQueueMixin, OwnAcc
                 response = await self._send_proactive_markdown(chat_id, content)
         except TimeoutError:
             return SendResult(success=False, error="Timeout sending message to WeCom")
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             logger.error("[%s] Send failed: %s", self.name, exc)
             return self._send_failure(str(exc), str(STREAM_NOT_SUBSCRIBED_ERRCODE) in str(exc))
         if error := self._response_error(response):

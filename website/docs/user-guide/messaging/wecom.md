@@ -124,9 +124,9 @@ Set these in `config.yaml` under `platforms.wecom.extra`:
 | `allow_from` | `[]` | User IDs allowed for DMs (when dm_policy=allowlist) |
 | `group_allow_from` | `[]` | Group IDs allowed (when group_policy=allowlist) |
 | `groups` | `{}` | Per-group configuration (see below) |
-| `stream_keepalive_enabled` | `false` | Send periodic keepalive frames to refresh WeCom's ~6-minute reply-stream window on long turns |
+| `stream_keepalive_enabled` | `true` | Resend existing stream content periodically. This does not extend the stream lifetime. |
 | `stream_keepalive_interval_seconds` | `120` | Keepalive frame cadence when enabled |
-| `stream_safe_duration_seconds` | `330` | Stream age after which finalize prefers the reliable proactive send |
+| `stream_safe_duration_seconds` | `330` | Close a long-running stream with a progress notice after this many seconds (maximum 540). The answer follows separately. |
 
 ## Access Policies
 
@@ -248,7 +248,7 @@ Files exceeding the absolute 20 MB limit are rejected with an informational mess
 
 When the bot receives a message via the WeCom callback, the adapter remembers the inbound request ID. If a response is sent while the request context is still active, the adapter uses WeCom's reply-mode (`aibot_respond_msg`) to correlate the response directly to the inbound message. This provides a more natural conversation experience in the WeCom client.
 
-When a native reply stream is active, the response streams incrementally through reply-mode `msgtype: "stream"` frames. If the inbound request context has expired or is unavailable (or a stream frame fails), the adapter falls back to proactive message sending via `aibot_send_msg`.
+Short replies finish in the original streaming message. [WeCom sets a 10-minute limit](https://developer.work.weixin.qq.com/document/path/101463) from the first frame, including time spent waiting for tools. At the configured safe duration, Hermes closes the message with a progress notice and continues working. The completed answer uses a separate Markdown reply tied to the original request, even if another person has since posted in the group. This protection also works with keepalives disabled.
 
 Reply-mode also works for media: uploaded media can be sent as a reply to the originating message.
 
